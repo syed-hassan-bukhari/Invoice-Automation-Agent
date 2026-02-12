@@ -1,0 +1,396 @@
+{
+  "name": "Invoice Email Intake & AI Processing",
+  "nodes": [
+    {
+      "parameters": {
+        "pollTimes": {
+          "item": [
+            {
+              "mode": "everyMinute"
+            }
+          ]
+        },
+        "mailbox": "INBOX",
+        "options": {
+          "attachments": "all"
+        }
+      },
+      "id": "trigger-email",
+      "name": "Email Trigger",
+      "type": "n8n-nodes-base.emailReadImap",
+      "typeVersion": 2,
+      "position": [250, 300],
+      "notes": "Monitors finance@yourcompany.com for incoming invoices"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": false,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.attachments }}",
+              "rightValue": "",
+              "operator": {
+                "type": "object",
+                "operation": "notEmpty"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "filter-has-attachment",
+      "name": "Has Attachment?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [470, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Filter valid invoice file types\nconst validExtensions = ['pdf', 'jpg', 'jpeg', 'png', 'xml'];\nconst attachments = $input.item.json.attachments || [];\n\nconst validAttachments = attachments.filter(att => {\n  const extension = att.fileName?.split('.').pop()?.toLowerCase();\n  return validExtensions.includes(extension);\n});\n\nif (validAttachments.length === 0) {\n  return [{ json: { \n    status: 'no_valid_attachment',\n    sender: $input.item.json.from,\n    subject: $input.item.json.subject,\n    attachments: attachments.map(a => a.fileName)\n  }}];\n}\n\nreturn [{ json: {\n  ...$ input.item.json,\n  validAttachments: validAttachments,\n  status: 'valid_attachment_found'\n}}];"
+      },
+      "id": "filter-file-types",
+      "name": "Filter File Types",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [690, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Check sender domain against known suppliers\nconst knownSuppliers = [\n  'supplier-a.com',\n  'supplier-b.com',\n  'vendor-c.com'\n];\n\nconst senderEmail = $input.item.json.from?.address || '';\nconst senderDomain = senderEmail.split('@')[1]?.toLowerCase();\n\nconst isKnownSupplier = knownSuppliers.includes(senderDomain);\nconst trustScore = isKnownSupplier ? 0.9 : 0.5;\n\nreturn [{ json: {\n  ...$input.item.json,\n  senderDomain: senderDomain,\n  isKnownSupplier: isKnownSupplier,\n  trustScore: trustScore,\n  requiresReview: !isKnownSupplier\n}}];"
+      },
+      "id": "validate-sender",
+      "name": "Validate Sender",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [910, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Check if PDF contains text or is scanned\nconst attachment = $input.item.json.validAttachments[0];\nconst fileName = attachment.fileName;\nconst extension = fileName.split('.').pop().toLowerCase();\n\nlet documentType = 'scanned'; // default\n\nif (extension === 'pdf') {\n  // In production, you would check PDF content\n  // For now, we'll use a heuristic\n  const fileSize = attachment.fileSize || 0;\n  \n  // Small PDFs are usually text-based\n  if (fileSize < 500000) {\n    documentType = 'digital';\n  }\n} else if (['jpg', 'jpeg', 'png'].includes(extension)) {\n  documentType = 'scanned';\n}\n\nreturn [{ json: {\n  ...$input.item.json,\n  documentType: documentType,\n  needsOCR: documentType === 'scanned'\n}}];"
+      },
+      "id": "check-document-type",
+      "name": "Check Document Type",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1130, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {},
+          "conditions": [
+            {
+              "leftValue": "={{ $json.needsOCR }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ]
+        }
+      },
+      "id": "route-by-type",
+      "name": "Needs OCR?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1350, 300]
+    },
+    {
+      "parameters": {
+        "operation": "ocr",
+        "options": {
+          "language": "eng"
+        }
+      },
+      "id": "ocr-extraction",
+      "name": "OCR Extraction",
+      "type": "n8n-nodes-base.googleCloudVision",
+      "typeVersion": 1,
+      "position": [1570, 200],
+      "notes": "Extract text from scanned invoices. Alternative: Tesseract OCR node"
+    },
+    {
+      "parameters": {
+        "model": "mistral-large-latest",
+        "messages": {
+          "values": [
+            {
+              "content": "=Extract invoice information from the following document and return ONLY a valid JSON object with this exact schema:\n\n{\n  \"supplier_name\": \"string\",\n  \"supplier_vat\": \"string\",\n  \"invoice_number\": \"string\",\n  \"invoice_date\": \"YYYY-MM-DD\",\n  \"total_incl_vat\": number,\n  \"total_excl_vat\": number,\n  \"vat_amount\": number,\n  \"currency\": \"EUR\",\n  \"iban\": \"string\",\n  \"payment_reference\": \"string\",\n  \"confidence\": number (0.0 to 1.0)\n}\n\nDocument text:\n{{ $json.text || $json.content }}\n\nReturn ONLY the JSON, no other text."
+            }
+          ]
+        },
+        "options": {
+          "temperature": 0.1,
+          "responseFormat": "json_object"
+        }
+      },
+      "id": "ai-extraction",
+      "name": "AI Invoice Extraction",
+      "type": "@n8n/n8n-nodes-langchain.lmChatMistralCloud",
+      "typeVersion": 1,
+      "position": [1790, 300],
+      "notes": "Uses Mistral AI to extract structured invoice data"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Validate extracted JSON\ntry {\n  const aiResponse = $input.item.json.response || $input.item.json.content;\n  const invoiceData = typeof aiResponse === 'string' ? JSON.parse(aiResponse) : aiResponse;\n  \n  // Validation\n  const requiredFields = ['supplier_name', 'invoice_number', 'total_incl_vat', 'invoice_date'];\n  const missingFields = requiredFields.filter(field => !invoiceData[field]);\n  \n  if (missingFields.length > 0) {\n    return [{ json: {\n      status: 'validation_failed',\n      error: `Missing required fields: ${missingFields.join(', ')}`,\n      extractedData: invoiceData\n    }}];\n  }\n  \n  // Add metadata\n  return [{ json: {\n    status: 'extraction_successful',\n    invoiceData: invoiceData,\n    extractedAt: new Date().toISOString(),\n    originalEmail: {\n      from: $('Email Trigger').item.json.from,\n      subject: $('Email Trigger').item.json.subject,\n      receivedDate: $('Email Trigger').item.json.date\n    }\n  }}];\n  \n} catch (error) {\n  return [{ json: {\n    status: 'parsing_failed',\n    error: error.message,\n    rawResponse: $input.item.json\n  }}];\n}"
+      },
+      "id": "validate-extraction",
+      "name": "Validate Extraction",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2010, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Generate structured filename\nconst invoice = $input.item.json.invoiceData;\nconst date = invoice.invoice_date.replace(/-/g, '');\nconst supplier = invoice.supplier_name.replace(/[^a-zA-Z0-9]/g, '-').substring(0, 30);\nconst invoiceNo = invoice.invoice_number.replace(/[^a-zA-Z0-9]/g, '-');\nconst amount = invoice.total_incl_vat.toFixed(2);\n\nconst filename = `${invoice.invoice_date}__${supplier}__${invoiceNo}__${amount}.pdf`;\nconst year = invoice.invoice_date.split('-')[0];\nconst month = invoice.invoice_date.split('-')[1];\n\nreturn [{ json: {\n  ...$input.item.json,\n  storage: {\n    filename: filename,\n    path: `/Finance/Inbox/${year}/${month}/`,\n    fullPath: `/Finance/Inbox/${year}/${month}/${filename}`\n  }\n}}];"
+      },
+      "id": "generate-filename",
+      "name": "Generate Filename",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2230, 300]
+    },
+    {
+      "parameters": {
+        "resource": "file",
+        "operation": "upload",
+        "path": "={{ $json.storage.fullPath }}",
+        "binaryData": true,
+        "options": {}
+      },
+      "id": "save-to-storage",
+      "name": "Save PDF to Cloud Storage",
+      "type": "n8n-nodes-base.nextCloud",
+      "typeVersion": 1,
+      "position": [2450, 200],
+      "notes": "Alternative: Google Drive, OneDrive, S3, etc."
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "=INSERT INTO invoice_staging (\n  supplier_name,\n  invoice_number,\n  invoice_date,\n  total_incl_vat,\n  total_excl_vat,\n  vat_amount,\n  currency,\n  iban,\n  payment_reference,\n  confidence,\n  is_scanned,\n  status,\n  payment_verified,\n  storage_path,\n  sender_email,\n  created_at\n) VALUES (\n  '{{ $json.invoiceData.supplier_name }}',\n  '{{ $json.invoiceData.invoice_number }}',\n  '{{ $json.invoiceData.invoice_date }}',\n  {{ $json.invoiceData.total_incl_vat }},\n  {{ $json.invoiceData.total_excl_vat }},\n  {{ $json.invoiceData.vat_amount }},\n  '{{ $json.invoiceData.currency }}',\n  '{{ $json.invoiceData.iban }}',\n  '{{ $json.invoiceData.payment_reference }}',\n  {{ $json.invoiceData.confidence }},\n  {{ $json.needsOCR }},\n  'awaiting_payment',\n  false,\n  '{{ $json.storage.fullPath }}',\n  '{{ $json.originalEmail.from.address }}',\n  NOW()\n) RETURNING id;",
+        "options": {}
+      },
+      "id": "save-to-staging-db",
+      "name": "Save to Staging DB",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [2450, 300],
+      "notes": "Store invoice data in staging database"
+    },
+    {
+      "parameters": {
+        "operation": "create",
+        "resource": "file",
+        "path": "={{ $json.storage.path }}invoice_{{ $json.invoiceData.invoice_number }}_metadata.json",
+        "fileContent": "={{ JSON.stringify($json, null, 2) }}",
+        "options": {}
+      },
+      "id": "save-json-metadata",
+      "name": "Save JSON Metadata",
+      "type": "n8n-nodes-base.nextCloud",
+      "typeVersion": 1,
+      "position": [2450, 400]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://hooks.slack.com/services/YOUR/WEBHOOK/URL",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "text",
+              "value": "=✅ New invoice processed:\n*Supplier:* {{ $json.invoiceData.supplier_name }}\n*Amount:* €{{ $json.invoiceData.total_incl_vat }}\n*Invoice:* {{ $json.invoiceData.invoice_number }}\n*Status:* Awaiting payment verification"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "notify-success",
+      "name": "Notify Success",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [2670, 300],
+      "notes": "Alternative: Teams, Email, Discord"
+    },
+    {
+      "parameters": {
+        "operation": "create",
+        "resource": "databaseItem",
+        "databaseId": "YOUR_NOTION_DATABASE_ID",
+        "properties": {
+          "values": [
+            {
+              "key": "Supplier",
+              "textContent": "={{ $json.invoiceData.supplier_name }}"
+            },
+            {
+              "key": "Invoice Number",
+              "textContent": "={{ $json.invoiceData.invoice_number }}"
+            },
+            {
+              "key": "Amount",
+              "numberValue": "={{ $json.invoiceData.total_incl_vat }}"
+            },
+            {
+              "key": "Status",
+              "selectValue": "Awaiting Payment"
+            }
+          ]
+        }
+      },
+      "id": "log-to-notion",
+      "name": "Log to Notion",
+      "type": "n8n-nodes-base.notion",
+      "typeVersion": 2,
+      "position": [2670, 400],
+      "notes": "Optional: Track in Notion dashboard"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://hooks.slack.com/services/YOUR/WEBHOOK/URL",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "text",
+              "value": "=⚠️ Non-invoice email logged:\n*From:* {{ $json.sender }}\n*Subject:* {{ $json.subject }}\n*Reason:* No valid attachment"
+            }
+          ]
+        }
+      },
+      "id": "log-non-invoice",
+      "name": "Log Non-Invoice Mail",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [690, 500],
+      "notes": "Log emails without valid attachments"
+    }
+  ],
+  "connections": {
+    "Email Trigger": {
+      "main": [[{
+        "node": "Has Attachment?",
+        "type": "main",
+        "index": 0
+      }]]
+    },
+    "Has Attachment?": {
+      "main": [
+        [{
+          "node": "Filter File Types",
+          "type": "main",
+          "index": 0
+        }],
+        [{
+          "node": "Log Non-Invoice Mail",
+          "type": "main",
+          "index": 0
+        }]
+      ]
+    },
+    "Filter File Types": {
+      "main": [[{
+        "node": "Validate Sender",
+        "type": "main",
+        "index": 0
+      }]]
+    },
+    "Validate Sender": {
+      "main": [[{
+        "node": "Check Document Type",
+        "type": "main",
+        "index": 0
+      }]]
+    },
+    "Check Document Type": {
+      "main": [[{
+        "node": "Needs OCR?",
+        "type": "main",
+        "index": 0
+      }]]
+    },
+    "Needs OCR?": {
+      "main": [
+        [{
+          "node": "OCR Extraction",
+          "type": "main",
+          "index": 0
+        }],
+        [{
+          "node": "AI Invoice Extraction",
+          "type": "main",
+          "index": 0
+        }]
+      ]
+    },
+    "OCR Extraction": {
+      "main": [[{
+        "node": "AI Invoice Extraction",
+        "type": "main",
+        "index": 0
+      }]]
+    },
+    "AI Invoice Extraction": {
+      "main": [[{
+        "node": "Validate Extraction",
+        "type": "main",
+        "index": 0
+      }]]
+    },
+    "Validate Extraction": {
+      "main": [[{
+        "node": "Generate Filename",
+        "type": "main",
+        "index": 0
+      }]]
+    },
+    "Generate Filename": {
+      "main": [[{
+        "node": "Save PDF to Cloud Storage",
+        "type": "main",
+        "index": 0
+      }, {
+        "node": "Save to Staging DB",
+        "type": "main",
+        "index": 0
+      }, {
+        "node": "Save JSON Metadata",
+        "type": "main",
+        "index": 0
+      }]]
+    },
+    "Save to Staging DB": {
+      "main": [[{
+        "node": "Notify Success",
+        "type": "main",
+        "index": 0
+      }]]
+    },
+    "Notify Success": {
+      "main": [[{
+        "node": "Log to Notion",
+        "type": "main",
+        "index": 0
+      }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [],
+  "triggerCount": 1,
+  "updatedAt": "2024-02-12T00:00:00.000Z",
+  "versionId": "1"
+}

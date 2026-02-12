@@ -1,0 +1,290 @@
+{
+  "name": "Payment Verification & Auto-Posting",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 1
+            }
+          ]
+        }
+      },
+      "id": "cron-trigger",
+      "name": "Schedule Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1,
+      "position": [250, 300],
+      "notes": "Runs every hour to check for payments"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM invoice_staging WHERE status = 'awaiting_payment' AND created_at >= NOW() - INTERVAL '30 days' ORDER BY created_at DESC;",
+        "options": {}
+      },
+      "id": "get-pending-invoices",
+      "name": "Get Pending Invoices",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [470, 300]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "=https://api.rows.com/v1/spreadsheets/YOUR_SPREADSHEET_ID/tables/bank_transactions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "date_from",
+              "value": "={{ $now.minus(30, 'days').toFormat('yyyy-MM-dd') }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "get-bank-transactions",
+      "name": "Get Bank Transactions",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [690, 300],
+      "notes": "Fetch recent bank transactions from rows.com"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Match invoices with bank transactions\nconst invoices = $('Get Pending Invoices').all();\nconst transactions = $input.item.json.data || [];\n\nconst matches = [];\n\nfor (const invoice of invoices) {\n  const invoiceData = invoice.json;\n  const amount = invoiceData.total_incl_vat;\n  \n  // Find matching transaction\n  const match = transactions.find(tx => {\n    const txAmount = Math.abs(parseFloat(tx.amount));\n    const amountMatch = Math.abs(txAmount - amount) <= 0.50; // ±0.50 tolerance\n    \n    const description = (tx.description || '').toLowerCase();\n    const supplierMatch = description.includes(invoiceData.supplier_name.toLowerCase());\n    const invoiceMatch = description.includes(invoiceData.invoice_number.toLowerCase());\n    const referenceMatch = invoiceData.payment_reference && \n                          description.includes(invoiceData.payment_reference.toLowerCase());\n    \n    return amountMatch && (supplierMatch || invoiceMatch || referenceMatch);\n  });\n  \n  if (match) {\n    matches.push({\n      invoice: invoiceData,\n      transaction: match,\n      matchedAt: new Date().toISOString(),\n      matchConfidence: 0.95\n    });\n  }\n}\n\nreturn matches.map(m => ({ json: m }));"
+      },
+      "id": "match-payments",
+      "name": "Match Payments",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [910, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "=UPDATE invoice_staging SET \n  status = 'paid',\n  payment_verified = true,\n  payment_date = '{{ $json.transaction.date }}',\n  bank_transaction_id = '{{ $json.transaction.id }}',\n  updated_at = NOW()\nWHERE id = {{ $json.invoice.id }}\nRETURNING *;",
+        "options": {}
+      },
+      "id": "update-invoice-status",
+      "name": "Mark as Paid",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [1130, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Map supplier to GL account\nconst glAccountMapping = {\n  'supplier-a': '4100',\n  'supplier-b': '4200',\n  'vendor-c': '4300',\n  'microsoft': '4410',\n  'google': '4420',\n  'amazon': '4500'\n};\n\nconst supplier = $json.supplier_name.toLowerCase();\nlet glAccount = '9999'; // Unknown expenses\n\n// Try exact match first\nfor (const [key, value] of Object.entries(glAccountMapping)) {\n  if (supplier.includes(key)) {\n    glAccount = value;\n    break;\n  }\n}\n\nreturn [{ json: {\n  ...$json,\n  glAccount: glAccount,\n  needsManualReview: glAccount === '9999'\n}}];"
+      },
+      "id": "map-gl-account",
+      "name": "Map GL Account",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1350, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.wefact.com/v2/purchase-invoices",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "contentType": "json",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "supplier_name",
+              "value": "={{ $json.supplier_name }}"
+            },
+            {
+              "name": "invoice_number",
+              "value": "={{ $json.invoice_number }}"
+            },
+            {
+              "name": "invoice_date",
+              "value": "={{ $json.invoice_date }}"
+            },
+            {
+              "name": "total_amount",
+              "value": "={{ $json.total_incl_vat }}"
+            },
+            {
+              "name": "gl_account",
+              "value": "={{ $json.glAccount }}"
+            },
+            {
+              "name": "notes",
+              "value": "AI verified, payment confirmed via bank integration"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "post-to-wefact",
+      "name": "Post to Accounting System",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [1570, 300],
+      "notes": "Create purchase invoice in WeFact or your accounting system"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "=UPDATE invoice_staging SET \n  status = 'booked',\n  wefact_id = '{{ $json.id }}',\n  gl_account = '{{ $('Map GL Account').item.json.glAccount }}',\n  posted_at = NOW(),\n  updated_at = NOW()\nWHERE id = {{ $('Mark as Paid').item.json.id }};",
+        "options": {}
+      },
+      "id": "update-booked-status",
+      "name": "Update Booked Status",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [1790, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://hooks.slack.com/services/YOUR/WEBHOOK/URL",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "text",
+              "value": "=💰 Invoice automatically posted to accounting:\n*Supplier:* {{ $('Mark as Paid').item.json.supplier_name }}\n*Amount:* €{{ $('Mark as Paid').item.json.total_incl_vat }}\n*Invoice:* {{ $('Mark as Paid').item.json.invoice_number }}\n*GL Account:* {{ $('Map GL Account').item.json.glAccount }}\n*Payment Date:* {{ $('Mark as Paid').item.json.payment_date }}"
+            }
+          ]
+        }
+      },
+      "id": "notify-posted",
+      "name": "Notify Posted",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [2010, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {},
+          "conditions": [
+            {
+              "leftValue": "={{ $json.needsManualReview }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ]
+        }
+      },
+      "id": "check-manual-review",
+      "name": "Needs Manual Review?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1570, 500]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://hooks.slack.com/services/YOUR/WEBHOOK/URL",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "text",
+              "value": "=⚠️ Manual review required:\n*Supplier:* {{ $json.supplier_name }}\n*Amount:* €{{ $json.total_incl_vat }}\n*Invoice:* {{ $json.invoice_number }}\n*Reason:* Unknown supplier - assigned to GL 9999\n*Action:* Please review and update GL account"
+            }
+          ]
+        }
+      },
+      "id": "alert-manual-review",
+      "name": "Alert Manual Review",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [1790, 600]
+    }
+  ],
+  "connections": {
+    "Schedule Trigger": {
+      "main": [[{
+        "node": "Get Pending Invoices",
+        "type": "main",
+        "index": 0
+      }]]
+    },
+    "Get Pending Invoices": {
+      "main": [[{
+        "node": "Get Bank Transactions",
+        "type": "main",
+        "index": 0
+      }]]
+    },
+    "Get Bank Transactions": {
+      "main": [[{
+        "node": "Match Payments",
+        "type": "main",
+        "index": 0
+      }]]
+    },
+    "Match Payments": {
+      "main": [[{
+        "node": "Mark as Paid",
+        "type": "main",
+        "index": 0
+      }]]
+    },
+    "Mark as Paid": {
+      "main": [[{
+        "node": "Map GL Account",
+        "type": "main",
+        "index": 0
+      }]]
+    },
+    "Map GL Account": {
+      "main": [[{
+        "node": "Post to Accounting System",
+        "type": "main",
+        "index": 0
+      }, {
+        "node": "Needs Manual Review?",
+        "type": "main",
+        "index": 0
+      }]]
+    },
+    "Post to Accounting System": {
+      "main": [[{
+        "node": "Update Booked Status",
+        "type": "main",
+        "index": 0
+      }]]
+    },
+    "Update Booked Status": {
+      "main": [[{
+        "node": "Notify Posted",
+        "type": "main",
+        "index": 0
+      }]]
+    },
+    "Needs Manual Review?": {
+      "main": [
+        [{
+          "node": "Alert Manual Review",
+          "type": "main",
+          "index": 0
+        }],
+        []
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [],
+  "triggerCount": 1,
+  "updatedAt": "2024-02-12T00:00:00.000Z",
+  "versionId": "1"
+}

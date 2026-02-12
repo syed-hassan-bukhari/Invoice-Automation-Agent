@@ -1,0 +1,314 @@
+{
+  "name": "Weekly Bank Reconciliation Report",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 8 * * 1"
+            }
+          ]
+        }
+      },
+      "id": "weekly-trigger",
+      "name": "Every Monday 8 AM",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1,
+      "position": [250, 300],
+      "notes": "Runs every Monday at 08:00"
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "=https://api.rows.com/v1/spreadsheets/YOUR_SPREADSHEET_ID/tables/bank_transactions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "date_from",
+              "value": "={{ $now.minus(30, 'days').toFormat('yyyy-MM-dd') }}"
+            },
+            {
+              "name": "transaction_type",
+              "value": "debit"
+            }
+          ]
+        }
+      },
+      "id": "get-bank-withdrawals",
+      "name": "Get Bank Withdrawals",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [470, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM invoice_staging WHERE status IN ('paid', 'booked') AND created_at >= NOW() - INTERVAL '30 days';",
+        "options": {}
+      },
+      "id": "get-invoices",
+      "name": "Get Invoices (Last 30 Days)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2,
+      "position": [470, 450]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "https://api.wefact.com/v2/purchase-invoices",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "date_from",
+              "value": "={{ $now.minus(30, 'days').toFormat('yyyy-MM-dd') }}"
+            }
+          ]
+        }
+      },
+      "id": "get-wefact-invoices",
+      "name": "Get Accounting Invoices",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [470, 600]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Find unmatched bank withdrawals\nconst bankTransactions = $('Get Bank Withdrawals').all().map(i => i.json);\nconst stagingInvoices = $('Get Invoices (Last 30 Days)').all().map(i => i.json);\nconst wefactInvoices = $('Get Accounting Invoices').all().map(i => i.json.data || []).flat();\n\n// Combine all known invoices\nconst allInvoices = [...stagingInvoices, ...wefactInvoices];\n\nconst mismatches = [];\nconst whitelistedVendors = ['microsoft', 'apple', 'google', 'mollie', 'stripe'];\n\nfor (const tx of bankTransactions.filter(t => t.data)) {\n  const transaction = tx.data;\n  const txAmount = Math.abs(parseFloat(transaction.amount));\n  const description = (transaction.description || '').toLowerCase();\n  \n  // Skip whitelisted vendors\n  const isWhitelisted = whitelistedVendors.some(vendor => description.includes(vendor));\n  if (isWhitelisted) continue;\n  \n  // Try to find matching invoice\n  const hasMatch = allInvoices.some(invoice => {\n    const invAmount = invoice.total_incl_vat || invoice.total_amount || 0;\n    const amountMatch = Math.abs(txAmount - invAmount) <= 0.50;\n    \n    const supplierMatch = invoice.supplier_name && \n                         description.includes(invoice.supplier_name.toLowerCase());\n    const invoiceMatch = invoice.invoice_number && \n                        description.includes(invoice.invoice_number.toLowerCase());\n    \n    return amountMatch && (supplierMatch || invoiceMatch);\n  });\n  \n  if (!hasMatch && txAmount > 10) { // Ignore small transactions\n    // Analyze reason\n    let reason = 'Unknown transaction';\n    let suggestedAction = 'Investigate transaction';\n    \n    if (description.includes('subscription')) {\n      reason = 'Possible subscription without email invoice';\n      suggestedAction = 'Add to whitelist or book manually';\n    } else if (description.includes('portal') || description.includes('online')) {\n      reason = 'Possibly portal-only invoice';\n      suggestedAction = 'Check supplier portal';\n    } else if (description.match(/\\d{10,}/)) {\n      reason = 'Contains reference number';\n      suggestedAction = 'Search for invoice by reference';\n    }\n    \n    mismatches.push({\n      date: transaction.date,\n      amount: txAmount,\n      description: transaction.description,\n      supplier: transaction.counterparty || 'Unknown',\n      reason: reason,\n      suggestedAction: suggestedAction,\n      transactionId: transaction.id\n    });\n  }\n}\n\nreturn [{ json: {\n  reportDate: new Date().toISOString(),\n  periodStart: $now.minus(30, 'days').toFormat('yyyy-MM-dd'),\n  periodEnd: $now.toFormat('yyyy-MM-dd'),\n  totalMismatches: mismatches.length,\n  mismatches: mismatches\n}}];"
+      },
+      "id": "find-mismatches",
+      "name": "Find Mismatches",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [690, 400]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Generate Excel report data\nconst data = $input.item.json;\n\nconst excelData = [\n  ['Date', 'Amount', 'Description', 'Supplier', 'Reason', 'Suggested Action'],\n  ...data.mismatches.map(m => [\n    m.date,\n    `€${m.amount.toFixed(2)}`,\n    m.description,\n    m.supplier,\n    m.reason,\n    m.suggestedAction\n  ])\n];\n\nconst summary = [\n  [''],\n  ['Summary'],\n  ['Report Date', new Date().toISOString().split('T')[0]],\n  ['Period', `${data.periodStart} to ${data.periodEnd}`],\n  ['Total Unmatched Transactions', data.totalMismatches],\n  ['Total Unmatched Amount', `€${data.mismatches.reduce((sum, m) => sum + m.amount, 0).toFixed(2)}`]\n];\n\nreturn [{ json: {\n  ...data,\n  excelData: [...excelData, ...summary],\n  filename: `Mismatch-Report-Week-${$now.toFormat('ww')}-${$now.toFormat('yyyy')}.xlsx`\n}}];"
+      },
+      "id": "prepare-excel",
+      "name": "Prepare Excel Report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [910, 400]
+    },
+    {
+      "parameters": {
+        "operation": "toFile",
+        "fileFormat": "xlsx",
+        "options": {
+          "sheetName": "Unmatched Transactions",
+          "headerRow": true
+        }
+      },
+      "id": "create-excel",
+      "name": "Create Excel File",
+      "type": "n8n-nodes-base.spreadsheetFile",
+      "typeVersion": 2,
+      "position": [1130, 400]
+    },
+    {
+      "parameters": {
+        "resource": "file",
+        "operation": "upload",
+        "path": "=/Finance/Reports/{{ $now.toFormat('yyyy') }}/{{ $json.filename }}",
+        "binaryData": true,
+        "options": {}
+      },
+      "id": "save-report",
+      "name": "Save Report to Cloud",
+      "type": "n8n-nodes-base.nextCloud",
+      "typeVersion": 1,
+      "position": [1350, 400]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://hooks.slack.com/services/YOUR/WEBHOOK/URL",
+        "sendBody": true,
+        "contentType": "json",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "text",
+              "value": "=📊 *Weekly Finance Reconciliation Report*\n\n*Period:* {{ $('Find Mismatches').item.json.periodStart }} to {{ $('Find Mismatches').item.json.periodEnd }}\n*Unmatched Transactions:* {{ $('Find Mismatches').item.json.totalMismatches }}\n\n{{ $('Find Mismatches').item.json.totalMismatches > 0 ? '⚠️ Action required: ' + $('Find Mismatches').item.json.totalMismatches + ' transactions need review' : '✅ All transactions matched!' }}\n\n📎 Report available in cloud storage"
+            },
+            {
+              "name": "blocks",
+              "value": "=[{\n  \"type\": \"section\",\n  \"text\": {\n    \"type\": \"mrkdwn\",\n    \"text\": \"*Top Unmatched Transactions:*\\n\" + {{ JSON.stringify($('Find Mismatches').item.json.mismatches.slice(0, 3).map(m => `• €${m.amount.toFixed(2)} - ${m.supplier} - ${m.reason}`).join('\\n')) }}\n  }\n}]"
+            }
+          ]
+        }
+      },
+      "id": "send-notification",
+      "name": "Send Teams/Slack Notification",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [1570, 400]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://graph.microsoft.com/v1.0/users/YOUR_USER_ID/sendMail",
+        "authentication": "oAuth2",
+        "sendBody": true,
+        "contentType": "json",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "message",
+              "value": "={\n  \"subject\": \"Weekly Bank Reconciliation - Week {{ $now.toFormat('ww') }}\",\n  \"body\": {\n    \"contentType\": \"HTML\",\n    \"content\": \"<h2>Weekly Reconciliation Report</h2><p><strong>Period:</strong> {{ $('Find Mismatches').item.json.periodStart }} to {{ $('Find Mismatches').item.json.periodEnd }}</p><p><strong>Unmatched Transactions:</strong> {{ $('Find Mismatches').item.json.totalMismatches }}</p><p>Please review the attached report for details.</p>\"\n  },\n  \"toRecipients\": [\n    { \"emailAddress\": { \"address\": \"finance@yourcompany.com\" } }\n  ]\n}"
+            }
+          ]
+        }
+      },
+      "id": "send-email",
+      "name": "Send Email Report",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [1570, 550],
+      "notes": "Optional: Send email with report attachment"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {},
+          "conditions": [
+            {
+              "leftValue": "={{ $json.totalMismatches }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "equals"
+              }
+            }
+          ]
+        }
+      },
+      "id": "check-mismatches",
+      "name": "Any Mismatches?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [690, 250]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://hooks.slack.com/services/YOUR/WEBHOOK/URL",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "text",
+              "value": "✅ Weekly Reconciliation: All transactions matched! No action required."
+            }
+          ]
+        }
+      },
+      "id": "notify-all-good",
+      "name": "Notify All Clear",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [910, 150]
+    }
+  ],
+  "connections": {
+    "Every Monday 8 AM": {
+      "main": [[{
+        "node": "Get Bank Withdrawals",
+        "type": "main",
+        "index": 0
+      }, {
+        "node": "Get Invoices (Last 30 Days)",
+        "type": "main",
+        "index": 0
+      }, {
+        "node": "Get Accounting Invoices",
+        "type": "main",
+        "index": 0
+      }]]
+    },
+    "Get Bank Withdrawals": {
+      "main": [[{
+        "node": "Find Mismatches",
+        "type": "main",
+        "index": 0
+      }]]
+    },
+    "Get Invoices (Last 30 Days)": {
+      "main": [[{
+        "node": "Find Mismatches",
+        "type": "main",
+        "index": 0
+      }]]
+    },
+    "Get Accounting Invoices": {
+      "main": [[{
+        "node": "Find Mismatches",
+        "type": "main",
+        "index": 0
+      }]]
+    },
+    "Find Mismatches": {
+      "main": [[{
+        "node": "Any Mismatches?",
+        "type": "main",
+        "index": 0
+      }]]
+    },
+    "Any Mismatches?": {
+      "main": [
+        [{
+          "node": "Notify All Clear",
+          "type": "main",
+          "index": 0
+        }],
+        [{
+          "node": "Prepare Excel Report",
+          "type": "main",
+          "index": 0
+        }]
+      ]
+    },
+    "Prepare Excel Report": {
+      "main": [[{
+        "node": "Create Excel File",
+        "type": "main",
+        "index": 0
+      }]]
+    },
+    "Create Excel File": {
+      "main": [[{
+        "node": "Save Report to Cloud",
+        "type": "main",
+        "index": 0
+      }]]
+    },
+    "Save Report to Cloud": {
+      "main": [[{
+        "node": "Send Teams/Slack Notification",
+        "type": "main",
+        "index": 0
+      }, {
+        "node": "Send Email Report",
+        "type": "main",
+        "index": 0
+      }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [],
+  "triggerCount": 1,
+  "updatedAt": "2024-02-12T00:00:00.000Z",
+  "versionId": "1"
+}

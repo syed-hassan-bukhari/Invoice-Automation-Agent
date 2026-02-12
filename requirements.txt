@@ -1,0 +1,32 @@
+# Python Requirements for Testing Scripts
+# Install with: pip install -r requirements.txt
+
+# PDF Processing
+PyPDF2==3.0.1
+
+# HTTP Requests
+requests==2.31.0
+
+# Optional: Advanced PDF extraction
+# pypdf==3.17.0
+# pdfplumber==0.10.3
+
+# Optional: OCR for scanned PDFs
+# pytesseract==0.3.10
+# Pillow==10.1.0
+
+# Optional: Excel generation
+# openpyxl==3.1.2
+# pandas==2.1.4
+
+# Optional: Database utilities
+# psycopg2-binary==2.9.9
+# sqlalchemy==2.0.23
+
+# Optional: Data validation
+# pydantic==2.5.2
+
+# Development tools
+# python-dotenv==1.0.0
+# black==23.12.1
+# pytest==7.4.3
