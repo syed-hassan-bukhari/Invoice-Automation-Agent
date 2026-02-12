@@ -384,7 +384,7 @@ This project is licensed under the MIT License - see LICENSE file for details.
 For questions or issues:
 - Open a GitHub issue
 - Join the [n8n community](https://community.n8n.io)
-- Contact: your-email@example.com
+- Contact: hassankhann900@gmail.com
 
 ## 🗺️ Roadmap
 
@@ -400,4 +400,4 @@ For questions or issues:
 
 ---
 
-**Built with ❤️ using n8n, AI, and automation magic**
+
